@@ -18,6 +18,13 @@
 # reviewed commit), pushes it to origin, and fast-forwards this branch and,
 # when it can do so safely, the main checkout.
 #
+# When GitHub fails rather than refuses, it retries: fetching at the start,
+# and pushing the same tested merge commit as long as origin's main has not
+# moved. Each pass of scripts/test.sh is recorded against the exact tree it
+# tested, so running land.sh again after a failed push lands an identical
+# tree without running the tests again. A recorded pass counts for 24 hours.
+# LAND_RETRY_DELAYS sets the waits between attempts, in seconds.
+#
 # The repo owner can land without a PASS by typing, by hand:
 #   .claude/hooks/land.sh --user-override "reason"
 # Every other check still applies, and the reason is recorded.
@@ -25,6 +32,12 @@
 set -u
 
 die() { echo "land.sh: $*" >&2; exit 1; }
+delays=${LAND_RETRY_DELAYS-30 90 180}
+# What git printed when it failed, on one line: the lines that carry the reason.
+last_line() {
+  printf '%s\n' "$1" | grep -v -e '^[[:space:]]*$' -e '^To ' | tr '\n' ' ' |
+    sed 's/[[:space:]]*$//' | cut -c1-400
+}
 
 # Prints the first tracked agent file, other than the real one, that calls
 # itself "reviewer". Claude Code picks among same-named agents by location,
@@ -64,7 +77,15 @@ if [ -f "$(git rev-parse --git-path MERGE_HEAD)" ]; then
 fi
 [ -z "$(git status --porcelain)" ] || die "the working tree has uncommitted or untracked files; commit or remove them first"
 
-git fetch --quiet origin "$default" || die "could not fetch origin/$default"
+fetched=no
+for wait_s in now $delays; do
+  if [ "$wait_s" != now ]; then
+    echo "land.sh: could not reach origin ($(last_line "$out")); retrying in ${wait_s}s" >&2
+    sleep "$wait_s"
+  fi
+  if out=$(git fetch --quiet origin "$default" 2>&1); then fetched=yes; break; fi
+done
+[ "$fetched" = yes ] || die "could not fetch origin/$default: $(last_line "$out")"
 base=$(git rev-parse --verify --quiet "origin/$default^{commit}") || die "origin/$default does not exist"
 head=$(git rev-parse HEAD)
 fork=$(git merge-base "$base" "$head") || die "this branch shares no history with origin/$default"
@@ -109,18 +130,32 @@ if [ "$base" != "$fork" ]; then
   echo "land.sh: origin/$default has moved; testing this branch merged with it"
 fi
 
-[ -x scripts/test.sh ] || { cleanup; die "scripts/test.sh is missing or not executable"; }
-echo "land.sh: running scripts/test.sh"
-if ! scripts/test.sh; then
-  cleanup
-  die "scripts/test.sh fails on the tree that would land. Nothing was pushed"
-fi
-if ! git diff --quiet; then
-  cleanup
-  die "scripts/test.sh changed tracked files, so the tested tree is not the committed one. Nothing was pushed"
+tree=$(git write-tree) || { cleanup; die "could not write the tree"; }
+tested="$dir/tested-$tree.md"
+if [ -f "$tested" ] && [ -n "$(find "$tested" -mmin -1440 2>/dev/null)" ]; then
+  echo "land.sh: scripts/test.sh already passed on exactly this tree ($(sed -n 's/^date: //p' "$tested" | head -n 1)); not running it again"
+else
+  [ -x scripts/test.sh ] || { cleanup; die "scripts/test.sh is missing or not executable"; }
+  echo "land.sh: running scripts/test.sh"
+  if ! scripts/test.sh; then
+    cleanup
+    die "scripts/test.sh fails on the tree that would land. Nothing was pushed"
+  fi
+  if ! git diff --quiet || [ "$(git write-tree)" != "$tree" ]; then
+    cleanup
+    die "scripts/test.sh changed tracked files, so the tested tree is not the committed one. Nothing was pushed"
+  fi
+  mkdir -p "$dir" && {
+    echo "<!-- Test record, written by .claude/hooks/land.sh. A later run that would land this same tree within 24 hours does not run the tests again. -->"
+    echo "tree: $tree"
+    echo "branch: $branch"
+    echo "head: $head"
+    echo "main: $base"
+    echo "date: $(date -u +%Y%m%dT%H%M%SZ)"
+    echo "result: scripts/test.sh passed"
+  } > "$tested"
 fi
 
-tree=$(git write-tree) || { cleanup; die "could not write the tree"; }
 brief=$(git diff --name-only --diff-filter=A "$fork" "$head" -- docs/briefs | head -n 1)
 title=""
 [ -n "$brief" ] && [ -f "$brief" ] && title=$(sed -n 's/^# *//p' "$brief" | head -n 1)
@@ -129,9 +164,32 @@ subject="Merge $branch"
 merge=$(printf '%s\n\nReviewed commit: %s\n%s\n' "$subject" "$head" "$review_line" |
         git commit-tree "$tree" -p "$base" -p "$head") || { cleanup; die "could not create the merge commit"; }
 
-if ! git push --quiet origin "$merge:refs/heads/$default"; then
+# Push. A push that fails while origin's main has not moved is retried with
+# the same merge commit: what lands is still exactly what was tested. One that
+# reported an error but went through counts as landed.
+pushed=no; tries=0
+set -- $delays
+while :; do
+  tries=$((tries + 1))
+  if out=$(git push --quiet origin "$merge:refs/heads/$default" 2>&1); then pushed=yes; break; fi
+  if git fetch --quiet origin "$default" >/dev/null 2>&1; then
+    now=$(git rev-parse "origin/$default")
+    if [ "$now" = "$merge" ]; then
+      echo "land.sh: the push reported an error, but origin/$default is at the merge commit, so it went through"
+      pushed=yes; break
+    fi
+    if [ "$now" != "$base" ]; then
+      cleanup
+      die "origin/$default moved while this ran: something else landed. Nothing was pushed. Run land.sh again: it takes in the new $default and tests the result"
+    fi
+  fi
+  [ $# -gt 0 ] || break
+  echo "land.sh: the push failed ($(last_line "$out")) and origin/$default has not moved; retrying in ${1}s" >&2
+  sleep "$1"; shift
+done
+if [ "$pushed" != yes ]; then
   cleanup
-  die "the push was rejected, most likely because origin/$default moved while this ran. Run land.sh again"
+  die "the push failed $tries times; the last error was: $(last_line "$out"). Nothing was pushed. The test pass on this tree is recorded: running land.sh again later, within 24 hours, pushes without running the tests, as long as origin/$default has not moved. Report this to the user if it keeps failing"
 fi
 
 cleanup
