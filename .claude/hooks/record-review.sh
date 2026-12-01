@@ -1,16 +1,17 @@
 #!/bin/sh
-# SubagentStop hook, matcher "reviewer".
-#
 # Saves the reviewer's final report, word for word, as the review record for
 # the commit it reviewed. Neither the reviewer (which has no write tools) nor
 # the implementing session writes this file.
 #
-# Where the report is. In auto mode Claude Code has a subagent deliver its
-# report with a SubagentHandback tool call, {"message": "<the report>"}, and
-# whatever plain text it wrote last is not the report. That call is in the
-# subagent's transcript, not in the hook input, so it is read from there. In
-# the other modes the report is the subagent's last message, which the hook
-# input carries as last_assistant_message.
+# .claude/settings.json registers it for two events:
+#   - PostToolUse on SubagentHandback. In auto mode a subagent delivers its
+#     report with that tool, and the report is the call's tool_input.message.
+#     Only the reviewer's own call counts (agent_type "reviewer").
+#   - SubagentStop for the reviewer. Outside auto mode the report is the
+#     reviewer's last message. In auto mode this event is ignored: the
+#     reviewer also stops while it waits for background work, mid-review,
+#     and its report arrives through the handback anyway. Outside auto mode,
+#     a last message without a VERDICT line is treated the same way.
 #
 # Records go to <main checkout>/.claude/reviews/<branch>/, which is git-ignored
 # and shared by every worktree, so a record outlives the task's worktree.
@@ -18,33 +19,6 @@
 #
 # Always exits 0. If anything here fails there is no valid record, and
 # land.sh refuses to land without one, so failure is safe.
-#
-#   record-review.sh --show <transcript.jsonl>
-# prints the report found in a reviewer's transcript and writes nothing.
-
-# The report in the last SubagentHandback call of a subagent transcript, or
-# nothing. Reads line by line, so a half-written last line is skipped. Only
-# the subagent's own tool calls count: text it was sent or read does not.
-handback() {
-  jq -nrR '
-    [ inputs | fromjson? | select(.type? == "assistant")
-      | .message.content[]?
-      | select(.type? == "tool_use" and .name? == "SubagentHandback")
-      | .input ] | last
-    | if . == null then empty
-      elif (.message? | type) == "string" then .message
-      else [.. | strings]
-           | (map(select(test("VERDICT:"))) | max_by(length)) // join("\n\n")
-      end' "$1" 2>/dev/null
-}
-
-if [ "${1:-}" = "--show" ]; then
-  [ -f "${2:-}" ] || { echo "usage: record-review.sh --show <reviewer transcript .jsonl>" >&2; exit 1; }
-  shown=$(handback "$2")
-  [ -n "$shown" ] || { echo "no SubagentHandback call in $2" >&2; exit 1; }
-  printf '%s\n' "$shown"
-  exit 0
-fi
 
 input=$(cat)
 field() { printf '%s' "$input" | jq -r "$1 // empty" 2>/dev/null; }
@@ -52,8 +26,18 @@ has_verdict() { printf '%s\n' "$1" | grep -Eq 'VERDICT:[[:space:]*_`]*(PASS|BLOC
 
 cwd=$(field .cwd)
 mode=$(field .permission_mode)
-last=$(field .last_assistant_message)
-transcript=$(field .agent_transcript_path)
+event=$(field .hook_event_name)
+
+case $event in
+  PostToolUse)
+    [ "$(field .tool_name)" = SubagentHandback ] || exit 0
+    [ "$(field .agent_type)" = reviewer ] || exit 0
+    report=$(field .tool_input.message); from="handback" ;;
+  *)
+    [ "$mode" = auto ] && exit 0
+    report=$(field .last_assistant_message); from="last message"
+    has_verdict "$report" || exit 0 ;;
+esac
 
 top=$(git -C "${cwd:-.}" rev-parse --show-toplevel 2>/dev/null) || exit 0
 common=$(cd "$top" && cd "$(git rev-parse --git-common-dir)" && pwd -P) || exit 0
@@ -64,27 +48,6 @@ branch=$(git -C "$top" symbolic-ref --quiet --short HEAD 2>/dev/null || echo det
 default=$(git -C "$top" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||')
 [ -n "$default" ] || default=main
 
-# The handback wins when there is one. The transcript may still be being
-# written when this hook starts, so a handback that names the current commit is
-# waited for, for a few seconds, when the session is in auto mode or the last
-# message is not a report.
-report=""; from=""
-if [ -n "$transcript" ]; then
-  limit=${REVIEW_RECORD_WAIT:-15}; n=0
-  while :; do
-    [ -f "$transcript" ] && report=$(handback "$transcript")
-    case $report in *"$head"*) break ;; esac
-    [ "$mode" != "auto" ] && has_verdict "$last" && break
-    [ "$n" -lt "$limit" ] || break
-    sleep 1; n=$((n + 1))
-  done
-fi
-if [ -n "$report" ]; then
-  from="handback"
-elif [ -n "$last" ]; then
-  report=$last; from="last message"
-fi
-
 verdict=$(printf '%s\n' "$report" | grep -Eo 'VERDICT:[[:space:]*_`]*(PASS|BLOCK)' | tail -n 1 | grep -Eo '(PASS|BLOCK)$')
 reviewed=$(printf '%s\n' "$report" | grep -Eo 'REVIEWED:[[:space:]*_`]*[0-9a-f]{40}' | tail -n 1 | grep -Eo '[0-9a-f]{40}$')
 
@@ -92,11 +55,10 @@ reviewed=$(printf '%s\n' "$report" | grep -Eo 'REVIEWED:[[:space:]*_`]*[0-9a-f]{
 # branch is at, made with the reviewer definition and hooks the branch started
 # from, and with no second agent file calling itself "reviewer".
 reason=""
-seen="permission mode: ${mode:-not given}; hook input fields: $(printf '%s' "$input" | jq -r 'keys | join(",")' 2>/dev/null)"
 if [ -z "$report" ]; then
-  reason="no report found; $seen"
+  reason="the reviewer handed back an empty report"
 elif [ -z "$verdict" ]; then
-  reason="the report has no VERDICT line; report taken from the reviewer's $from; $seen"
+  reason="the report has no VERDICT line"
 elif [ -z "$reviewed" ]; then
   reason="the report has no REVIEWED line"
 elif [ "$reviewed" != "$head" ]; then
